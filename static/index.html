@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FFmpeg Video Optimizer &amp; Quality Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">▶</div>
+        <div>
+          <h1>FFmpeg Video Studio</h1>
+          <p class="subtitle">Lossless-grade compression, audio/video quality diff, A/V sync diagnostics &amp; renaming</p>
+        </div>
+      </div>
+
+      <nav class="tabs" role="tablist" aria-label="Workspace tools">
+        <button class="tab-btn active" role="tab" aria-selected="true" data-tab="optimize">
+          1. Optimize &amp; Compress
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="compare">
+          2. Quality &amp; Sync Compare
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="rename">
+          3. Rename Files
+        </button>
+      </nav>
+
+      <div id="ffmpegStatusPill" class="status-pill checking" title="Checking FFmpeg installation">
+        Checking FFmpeg...
+      </div>
+    </header>
+
+    <div id="ffmpegMissingBanner" class="alert-banner hidden" role="alert">
+      <div>
+        <strong>FFmpeg / FFprobe not found in <code>.bin/</code> or PATH.</strong>
+        <span>Run <code>python3 setup_ffmpeg.py</code> (or <code>./start.sh</code> / <code>start.bat</code>) to download standalone binaries into <code>.bin/</code> without system-wide install:</span>
+      </div>
+      <button type="button" class="btn btn-sm" id="retryHealthBtn">Re-check</button>
+    </div>
+
+    <main class="main-grid">
+      <!-- Left Column: Local & Mounted Google Drive + Browser Upload Picker -->
+      <aside class="sidebar card">
+        <div class="card-header">
+          <h2>Media Sources</h2>
+          <span class="badge badge-muted">Local &amp; Google Drive</span>
+        </div>
+
+        <!-- Browser Upload / Dropzone -->
+        <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Upload files here">
+          <input id="browserFileInput" type="file" accept="video/*,.mov,.mp4,.mkv,.m4v,.avi,.webm" multiple class="hidden" />
+          <div class="drop-title">Upload files here</div>
+          <div class="drop-actions">
+            <button type="button" id="fsPickerBtn" class="btn btn-xs btn-secondary" title="Pick file via browser sandbox (uploads to staging)">
+              Browser Folder/File Access
+            </button>
+            <button type="button" id="nativePickerBtn" class="btn btn-xs btn-secondary" title="Open native OS file dialog (Finder on macOS, Explorer on Windows)">
+              OS File Dialog...
+            </button>
+          </div>
+        </div>
+
+        <div id="uploadProgressBox" class="upload-box hidden">
+          <div class="upload-row">
+            <span id="uploadFileName" class="mono truncate">Uploading...</span>
+            <span id="uploadPct">0%</span>
+          </div>
+          <div class="progress-track"><div id="uploadFill" class="progress-fill"></div></div>
+          <div id="uploadMeta" class="muted-xs"></div>
+        </div>
+
+        <!-- Mounted Drive & Folder Roots -->
+        <div class="roots-section">
+          <div class="section-label">Quick Locations</div>
+          <div id="rootsList" class="roots-list"></div>
+        </div>
+
+        <!-- Direct Path Bar -->
+        <form id="pathJumpForm" class="path-bar">
+          <input id="currentPathInput" type="text" placeholder="/path/to/folder" aria-label="Current directory path" />
+          <button type="submit" class="btn btn-xs">Go</button>
+          <button type="button" id="upDirBtn" class="btn btn-xs btn-secondary" title="Parent folder">↑</button>
+        </form>
+
+        <div class="browser-toolbar">
+          <label class="checkbox-inline">
+            <input type="checkbox" id="showAllFilesChk" />
+            <span>Show non-video files</span>
+          </label>
+          <button type="button" id="refreshDirBtn" class="btn btn-xs btn-ghost">↻ Refresh</button>
+        </div>
+
+        <div id="fileBrowserList" class="file-list" aria-label="Directory contents"></div>
+      </aside>
+
+      <!-- Right Column: Active Tab Workspace -->
+      <section class="workspace">
+        <!-- TAB 1: OPTIMIZE & COMPRESS -->
+        <div id="tab-optimize" class="tab-panel active">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Video Optimization</h2>
+                <p class="muted-sm">Select a file from Local or Mounted Google Drive (or drop one on the left). Output defaults to <code>&lt;name&gt;_optimized</code> in the same folder.</p>
+              </div>
+              <div id="optSourceBadge" class="badge badge-muted">No file selected</div>
+            </div>
+
+            <div id="optEmptyState" class="empty-state">
+              Select a video from the left panel and click <strong>Optimize</strong> (or drag &amp; drop a video) to inspect streams and preview the FFmpeg command.
+            </div>
+
+            <div id="optWorkspace" class="hidden">
+              <!-- Media Probe Summary -->
+              <div id="optProbeGrid" class="probe-grid"></div>
+
+              <div class="inline-preview-bar">
+                <button type="button" id="toggleSourcePreviewBtn" class="btn btn-xs btn-secondary">▶ Preview Source Video</button>
+                <span id="optSourcePathText" class="mono muted-xs truncate"></span>
+              </div>
+              <div id="optSourceVideoWrap" class="video-preview-wrap hidden">
+                <video id="optSourceVideo" controls preload="metadata"></video>
+              </div>
+
+              <!-- Presets -->
+              <div class="section-block">
+                <h3>1. Choose Optimization Profile</h3>
+                <div id="presetCards" class="preset-grid"></div>
+              </div>
+
+              <!-- Fine Tuning -->
+              <div class="section-block">
+                <h3>2. Encoding &amp; Output Settings</h3>
+                <div class="controls-grid">
+                  <label class="field">
+                    <span>Video Codec</span>
+                    <select id="optCodec">
+                      <option value="libx265">libx265 (HEVC — Best Size/Quality)</option>
+                      <option value="auto_gpu_hevc">Auto GPU HEVC (Mac VideoToolbox / NVENC / QSV / AMF)</option>
+                      <option value="hevc_videotoolbox">hevc_videotoolbox (Mac GPU Fast)</option>
+                      <option value="hevc_nvenc">hevc_nvenc (NVIDIA GPU HEVC)</option>
+                      <option value="hevc_qsv">hevc_qsv (Intel Quick Sync HEVC)</option>
+                      <option value="hevc_amf">hevc_amf (AMD GPU HEVC)</option>
+                      <option value="libx264">libx264 (H.264 — Max Compatibility)</option>
+                      <option value="h264_videotoolbox">h264_videotoolbox (Mac GPU H.264)</option>
+                      <option value="h264_nvenc">h264_nvenc (NVIDIA GPU H.264)</option>
+                      <option value="libsvtav1">libsvtav1 (AV1 — Ultra Compact)</option>
+                    </select>
+                  </label>
+
+                  <label class="field" id="crfField">
+                    <span>Quality (<span id="crfValueLabel">CRF 20</span>)</span>
+                    <input type="range" id="optCrf" min="14" max="30" step="1" value="20" />
+                    <small class="muted-xs">Lower = higher quality / larger file (18–22 is visually transparent)</small>
+                  </label>
+
+                  <label class="field hidden" id="vtQualityField">
+                    <span>Hardware Quality (<span id="vtQualityLabel">65</span>/100)</span>
+                    <input type="range" id="optVtQuality" min="40" max="90" step="1" value="65" />
+                    <small class="muted-xs">Higher = better quality (60–72 recommended for VideoToolbox)</small>
+                  </label>
+
+                  <label class="field" id="speedPresetField">
+                    <span>Compression Effort</span>
+                    <select id="optSpeedPreset">
+                      <option value="fast">fast (Quicker encode)</option>
+                      <option value="medium" selected>medium (Balanced)</option>
+                      <option value="slow">slow (Smaller file for same quality)</option>
+                      <option value="veryslow">veryslow (Maximum compression)</option>
+                    </select>
+                  </label>
+
+                  <label class="field">
+                    <span>Resolution</span>
+                    <select id="optMaxHeight">
+                      <option value="">Keep Original Resolution</option>
+                      <option value="2160">Cap at 4K (2160p)</option>
+                      <option value="1440">Cap at 1440p</option>
+                      <option value="1080">Cap at 1080p</option>
+                      <option value="720">Cap at 720p</option>
+                    </select>
+                  </label>
+
+                  <label class="field">
+                    <span>Audio Strategy</span>
+                    <select id="optAudioMode">
+                      <option value="smart">Smart (Copy AAC/AC3, else AAC 192k)</option>
+                      <option value="copy">Copy Original Audio (Zero loss &amp; sync-exact)</option>
+                      <option value="aac">Re-encode to AAC</option>
+                    </select>
+                  </label>
+
+                  <label class="field">
+                    <span>Output Container</span>
+                    <select id="optContainer">
+                      <option value="mp4">.mp4 (Recommended for web &amp; Drive)</option>
+                      <option value="mov">.mov (QuickTime native)</option>
+                      <option value="mkv">.mkv (Matroska)</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div class="toggles-row">
+                  <label class="checkbox-inline">
+                    <input type="checkbox" id="optSyncSafe" checked />
+                    <span>A/V Sync Protection (<code>-fps_mode passthrough</code> for VFR + zero-align timestamps)</span>
+                  </label>
+                  <label class="checkbox-inline">
+                    <input type="checkbox" id="optPreserveHdr" checked />
+                    <span>Preserve 10-bit / HDR color depth when present</span>
+                  </label>
+                  <label class="checkbox-inline" id="optSaveDirectWrap">
+                    <input type="checkbox" id="optSaveDirect" checked />
+                    <span>Save directly to source folder as <strong id="optOutputPreviewName" class="mono">name_optimized.mp4</strong></span>
+                  </label>
+                </div>
+              </div>
+
+              <!-- Command + Explanations -->
+              <div class="section-block">
+                <div class="section-header-row">
+                  <h3>3. Generated FFmpeg Command &amp; Flag Explanations</h3>
+                  <button type="button" id="copyCmdBtn" class="btn btn-xs btn-secondary">Copy Command</button>
+                </div>
+                <div id="codecNoteBanner" class="info-note hidden"></div>
+                <pre id="ffmpegCommandBox" class="cmd-box"></pre>
+                <div id="ffmpegExplanations" class="explain-list"></div>
+              </div>
+
+              <!-- Run & Progress -->
+              <div class="action-bar">
+                <button type="button" id="startOptimizeBtn" class="btn btn-primary">
+                  ▶ Run FFmpeg Optimization
+                </button>
+                <button type="button" id="cancelOptimizeBtn" class="btn btn-danger hidden">
+                  ■ Cancel
+                </button>
+              </div>
+
+              <div id="optProgressSection" class="progress-panel hidden">
+                <div class="progress-head">
+                  <strong id="optStageText">Encoding...</strong>
+                  <span id="optPctText" class="mono">0%</span>
+                </div>
+                <div class="progress-track"><div id="optProgressFill" class="progress-fill"></div></div>
+                <div id="optTelemetry" class="telemetry-row"></div>
+                <details class="log-drawer">
+                  <summary>FFmpeg Console Output</summary>
+                  <pre id="optLogsPre"></pre>
+                </details>
+              </div>
+
+              <div id="optResultCard" class="result-card hidden"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: COMPARE & SYNC DIAGNOSTICS -->
+        <div id="tab-compare" class="tab-panel">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Quality &amp; Audio Sync Comparison</h2>
+                <p class="muted-sm">Compare up to two files (Original vs Smaller Optimized) for video fidelity, audio quality, and A/V sync offset or drift.</p>
+              </div>
+              <button type="button" id="swapCompareBtn" class="btn btn-xs btn-secondary">⇄ Swap A / B</button>
+            </div>
+
+            <div class="compare-slots">
+              <div class="slot-box">
+                <div class="slot-label">File A — Reference / Original</div>
+                <div id="slotAInfo" class="slot-info empty">Select a file from the left panel and click <strong>Set A</strong></div>
+                <div class="slot-actions">
+                  <button type="button" id="clearSlotABtn" class="btn btn-xs btn-ghost hidden">Clear</button>
+                </div>
+              </div>
+              <div class="slot-box">
+                <div class="slot-label">File B — Smaller / Optimized <span class="muted-xs">(optional)</span></div>
+                <div id="slotBInfo" class="slot-info empty">Select a second file and click <strong>Set B</strong> (or leave empty for 1-file audit)</div>
+                <div class="slot-actions">
+                  <button type="button" id="clearSlotBBtn" class="btn btn-xs btn-ghost hidden">Clear</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="compare-controls">
+              <label class="field inline-field">
+                <span>Analysis Scope</span>
+                <select id="compareMode">
+                  <option value="sample" selected>Quick Multi-Point Sample (Start / Middle / End — recommended for GB files)</option>
+                  <option value="full">Full Video Scan (every frame — slower on long 4K files)</option>
+                </select>
+              </label>
+              <button type="button" id="runCompareBtn" class="btn btn-primary" disabled>
+                Analyze Quality &amp; Audio Sync
+              </button>
+            </div>
+
+            <div id="cmpProgressSection" class="progress-panel hidden">
+              <div class="progress-head">
+                <strong id="cmpStageText">Analyzing...</strong>
+                <span id="cmpPctText" class="mono">0%</span>
+              </div>
+              <div class="progress-track"><div id="cmpProgressFill" class="progress-fill"></div></div>
+            </div>
+
+            <div id="cmpResults" class="cmp-results hidden"></div>
+          </div>
+        </div>
+
+        <!-- TAB 3: RENAME FILES -->
+        <div id="tab-rename" class="tab-panel">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Rename &amp; Batch Rename Files</h2>
+                <p class="muted-sm">Rename files safely in the currently open folder (Local or Mounted Google Drive). Preview exact changes before applying.</p>
+              </div>
+              <span id="renameDirLabel" class="mono muted-xs"></span>
+            </div>
+
+            <div class="rename-rules">
+              <div class="controls-grid">
+                <label class="field">
+                  <span>Find Text (or Regex)</span>
+                  <input type="text" id="rnFind" placeholder="e.g. IMG_ or spaces" />
+                </label>
+                <label class="field">
+                  <span>Replace With</span>
+                  <input type="text" id="rnReplace" placeholder="e.g. Vacation_" />
+                </label>
+                <label class="field">
+                  <span>Add Prefix</span>
+                  <input type="text" id="rnPrefix" placeholder="e.g. 2026_" />
+                </label>
+                <label class="field">
+                  <span>Add Suffix (before extension)</span>
+                  <input type="text" id="rnSuffix" placeholder="e.g. _archive" />
+                </label>
+                <label class="field">
+                  <span>Case / Formatting</span>
+                  <select id="rnCase">
+                    <option value="keep">Keep original case</option>
+                    <option value="lower">lowercase</option>
+                    <option value="upper">UPPERCASE</option>
+                    <option value="slug">Clean spaces to underscores (_)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Sequential Numbering</span>
+                  <select id="rnSeq">
+                    <option value="none">None</option>
+                    <option value="suffix">Append _001, _002...</option>
+                    <option value="prefix">Prepend 001_, 002_...</option>
+                  </select>
+                </label>
+              </div>
+              <div class="toggles-row">
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="rnRegex" />
+                  <span>Treat "Find Text" as Regular Expression</span>
+                </label>
+                <button type="button" id="rnSelectAllBtn" class="btn btn-xs btn-secondary">Select All</button>
+                <button type="button" id="rnSelectNoneBtn" class="btn btn-xs btn-secondary">Clear Selection</button>
+              </div>
+            </div>
+
+            <div class="rename-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:36px"><input type="checkbox" id="rnMasterChk" checked /></th>
+                    <th>Current Filename</th>
+                    <th>New Filename Preview</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody id="renameTableBody"></tbody>
+              </table>
+            </div>
+
+            <div class="action-bar">
+              <button type="button" id="applyBatchRenameBtn" class="btn btn-primary">
+                Apply Selected Renames
+              </button>
+              <span id="renameResultMsg" class="muted-sm"></span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Single Rename Dialog -->
+  <dialog id="singleRenameDialog" class="modal-dialog">
+    <form method="dialog" id="singleRenameForm">
+      <h3>Rename File</h3>
+      <p id="singleRenameOld" class="mono muted-xs"></p>
+      <label class="field">
+        <span>New Filename</span>
+        <input type="text" id="singleRenameInput" required />
+      </label>
+      <p id="singleRenameError" class="error-text hidden"></p>
+      <div class="dialog-actions">
+        <button type="button" id="singleRenameCancelBtn" class="btn btn-secondary">Cancel</button>
+        <button type="submit" class="btn btn-primary">Rename</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>

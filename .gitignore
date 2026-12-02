@@ -1,0 +1,33 @@
+# Virtual environment & standalone binaries
+.venv/
+.bin/
+__pycache__/
+*.py[cod]
+
+# Local runtime staging, caches & machine-specific config
+.studio_data/
+.frame_cache/
+.staging_uploads/
+.staging_outputs/
+studio.config.json
+
+# Media files (never commit large local videos or test outputs)
+*.mov
+*.MOV
+*.mp4
+*.MP4
+*.m4v
+*.mkv
+*.avi
+*.webm
+*.mts
+*.m2ts
+*.ts
+*.flv
+*.wmv
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
