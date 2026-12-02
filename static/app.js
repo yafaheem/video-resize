@@ -26,6 +26,17 @@
     // Rename state
     renameTargetItem: null,
     renameSelectedPaths: new Set(),
+    // Region Extract & Redact state
+    regSource: null,
+    regProbe: null,
+    regMode: "extract",
+    regDisplayW: 0,
+    regDisplayH: 0,
+    regBoxes: [{ x: 0, y: 0, w: 640, h: 360 }],
+    regActiveIdx: 0,
+    regPlan: null,
+    regJobId: null,
+    regEventSource: null,
   };
 
   // ---------- Helpers ----------
@@ -86,6 +97,8 @@
     });
     if (tabName === "rename") {
       renderBatchRenameTable();
+    } else if (tabName === "region" && !state.regSource) {
+      $("regUseOptSourceBtn").classList.toggle("hidden", !state.optSource);
     }
   }
 
@@ -223,6 +236,7 @@
         </div>
         <div class="fs-actions">
           <button type="button" class="btn btn-xs btn-primary opt-pick-btn">Optimize</button>
+          <button type="button" class="btn btn-xs btn-secondary reg-pick-btn">Extract/Redact</button>
           <button type="button" class="btn btn-xs btn-secondary seta-btn">Set A</button>
           <button type="button" class="btn btn-xs btn-secondary setb-btn">Set B</button>
           <button type="button" class="btn btn-xs btn-ghost rename-item-btn">Rename</button>
@@ -235,6 +249,10 @@
       row.querySelector(".opt-pick-btn").addEventListener("click", () => {
         selectForOptimize({ path: f.path, name: f.name, size_bytes: f.size_bytes, isLocal: true });
         switchTab("optimize");
+      });
+      row.querySelector(".reg-pick-btn").addEventListener("click", () => {
+        selectForRegion({ path: f.path, name: f.name, size_bytes: f.size_bytes, isLocal: true });
+        switchTab("region");
       });
       row.querySelector(".seta-btn").addEventListener("click", () => {
         setCompareSlot("A", { path: f.path, name: f.name, size_bytes: f.size_bytes });
@@ -460,25 +478,26 @@
 
   function syncAvailableCodecOptions() {
     const encoders = state.capabilities?.encoders || {};
-    const select = $("optCodec");
-    if (!select) return;
-    Array.from(select.options).forEach((opt) => {
-      if (opt.value === "auto_gpu_hevc") {
-        const hw = state.config?.detected_hw_encoders || [];
-        opt.textContent = hw.length > 0
-          ? `Auto GPU HEVC (${hw[0]})`
-          : "Auto GPU HEVC (falls back to libx265 CPU)";
-        return;
-      }
-      const supported = encoders[opt.value];
-      if (supported === false) {
-        opt.disabled = true;
-        if (!opt.textContent.includes("[unavailable]")) {
-          opt.textContent += " [unavailable]";
+    [$("optCodec"), $("regCodec")].forEach((select) => {
+      if (!select) return;
+      Array.from(select.options).forEach((opt) => {
+        if (opt.value === "auto_gpu_hevc") {
+          const hw = state.config?.detected_hw_encoders || [];
+          opt.textContent = hw.length > 0
+            ? `Auto GPU HEVC (${hw[0]})`
+            : "Auto GPU HEVC (falls back to libx265 CPU)";
+          return;
         }
-      } else {
-        opt.disabled = false;
-      }
+        const supported = encoders[opt.value];
+        if (supported === false) {
+          opt.disabled = true;
+          if (!opt.textContent.includes("[unavailable]")) {
+            opt.textContent += " [unavailable]";
+          }
+        } else {
+          opt.disabled = false;
+        }
+      });
     });
   }
 
@@ -1219,6 +1238,11 @@
       state.slotB.name = newName;
       renderCompareSlots();
     }
+    if (state.regSource?.path === oldPath) {
+      state.regSource.path = newPath;
+      state.regSource.name = newName;
+      selectForRegion(state.regSource);
+    }
   }
 
   function computeNewFilename(file, seqIdx) {
@@ -1350,6 +1374,578 @@
       $("renameResultMsg").textContent = `Rename error: ${err.message}`;
     }
   });
+
+  // ---------- Tab 4: Extract & Redact Static Area ----------
+  function getDisplayDimensions(probe) {
+    const v = probe?.video || {};
+    const w = Number(v.width || 0);
+    const h = Number(v.height || 0);
+    const rot = Math.abs(Number(v.rotation || 0)) % 360;
+    return (rot === 90 || rot === 270) ? { w: h, h: w } : { w, h };
+  }
+
+  function clampRegionBox(box, snapEven = false) {
+    const dw = Math.max(2, state.regDisplayW || 1920);
+    const dh = Math.max(2, state.regDisplayH || 1080);
+    let x = Math.max(0, Math.min(dw - 2, Math.round(Number(box.x) || 0)));
+    let y = Math.max(0, Math.min(dh - 2, Math.round(Number(box.y) || 0)));
+    let w = Math.max(2, Math.min(dw - x, Math.round(Number(box.w) || 2)));
+    let h = Math.max(2, Math.min(dh - y, Math.round(Number(box.h) || 2)));
+    if (snapEven) {
+      w = Math.max(2, w - (w % 2));
+      h = Math.max(2, h - (h % 2));
+    }
+    return { x, y, w, h };
+  }
+
+  function syncRegionInputsFromActiveBox() {
+    const box = state.regBoxes[state.regActiveIdx] || state.regBoxes[0];
+    if (!box) return;
+    $("regX").value = box.x;
+    $("regY").value = box.y;
+    $("regW").value = box.w;
+    $("regH").value = box.h;
+  }
+
+  function renderRegionOverlay() {
+    const layer = $("regOverlayLayer");
+    const img = $("regFrameImg");
+    if (!layer || !img || !state.regDisplayW || !state.regDisplayH) return;
+
+    const dispRect = img.getBoundingClientRect();
+    if (!dispRect.width || !dispRect.height) return;
+    const scaleX = dispRect.width / state.regDisplayW;
+    const scaleY = dispRect.height / state.regDisplayH;
+
+    layer.innerHTML = "";
+    const styleVal = $("regRedactStyle").value;
+    const boxesToRender = state.regMode === "extract" ? state.regBoxes.slice(0, 1) : state.regBoxes;
+
+    boxesToRender.forEach((box, idx) => {
+      const div = document.createElement("div");
+      const isActive = idx === state.regActiveIdx;
+      let cls = `region-box ${state.regMode === "extract" ? "extract-mode" : "redact-mode"}`;
+      if (state.regMode === "redact" && styleVal === "blur") cls += " redact-blur";
+      if (state.regMode === "redact" && styleVal === "pixelate") cls += " redact-pixelate";
+      if (isActive) cls += " active";
+      div.className = cls;
+      div.dataset.idx = String(idx);
+      div.style.left = `${box.x * scaleX}px`;
+      div.style.top = `${box.y * scaleY}px`;
+      div.style.width = `${box.w * scaleX}px`;
+      div.style.height = `${box.h * scaleY}px`;
+
+      const tag = document.createElement("div");
+      tag.className = "region-box-tag";
+      tag.textContent = `${state.regMode === "extract" ? "Keep" : `#${idx + 1}`} ${box.w}×${box.h}`;
+      div.appendChild(tag);
+
+      ["nw", "ne", "sw", "se"].forEach((corner) => {
+        const h = document.createElement("div");
+        h.className = `region-handle ${corner}`;
+        h.dataset.handle = corner;
+        h.dataset.idx = String(idx);
+        div.appendChild(h);
+      });
+
+      layer.appendChild(div);
+    });
+
+    renderRegionBoxList();
+  }
+
+  function renderRegionBoxList() {
+    const list = $("regBoxesList");
+    if (!list) return;
+    list.innerHTML = "";
+    if (state.regMode !== "redact") return;
+
+    state.regBoxes.forEach((box, idx) => {
+      const chip = document.createElement("div");
+      chip.className = `region-box-chip ${idx === state.regActiveIdx ? "active" : ""}`;
+      chip.innerHTML = `
+        <span>#${idx + 1}: (${box.x}, ${box.y}) ${box.w}×${box.h}</span>
+        ${state.regBoxes.length > 1 ? `<button type="button" class="btn btn-xs btn-ghost" title="Remove box">✕</button>` : ""}
+      `;
+      chip.addEventListener("click", (e) => {
+        if (e.target.closest("button")) {
+          state.regBoxes.splice(idx, 1);
+          state.regActiveIdx = Math.max(0, Math.min(state.regActiveIdx, state.regBoxes.length - 1));
+          syncRegionInputsFromActiveBox();
+          renderRegionOverlay();
+          refreshRegionPreview();
+          return;
+        }
+        state.regActiveIdx = idx;
+        syncRegionInputsFromActiveBox();
+        renderRegionOverlay();
+      });
+      list.appendChild(chip);
+    });
+  }
+
+  function setRegionMode(mode) {
+    state.regMode = mode;
+    $("regModeExtractBtn").classList.toggle("selected", mode === "extract");
+    $("regModeRedactBtn").classList.toggle("selected", mode === "redact");
+    $("regRedactOptions").classList.toggle("hidden", mode !== "redact");
+    $("regAddBoxBtn").classList.toggle("hidden", mode !== "redact");
+    if (mode === "extract") {
+      state.regBoxes = [clampRegionBox(state.regBoxes[0] || { x: 0, y: 0, w: 640, h: 360 }, true)];
+      state.regActiveIdx = 0;
+      syncRegionInputsFromActiveBox();
+    }
+    syncRedactStyleControls();
+    renderRegionOverlay();
+    refreshRegionPreview();
+  }
+
+  function syncRedactStyleControls() {
+    const st = $("regRedactStyle").value;
+    $("regBlurField").classList.toggle("hidden", st !== "blur");
+    $("regPixelField").classList.toggle("hidden", st !== "pixelate");
+    $("regBlurLabel").textContent = $("regBlurSigma").value;
+    $("regPixelLabel").textContent = $("regPixelSize").value;
+    $("regCrfLabel").textContent = $("regCrf").value;
+  }
+
+  async function selectForRegion(sourceObj) {
+    state.regSource = sourceObj;
+    $("regSourceBadge").textContent = sourceObj.isLocal ? "Direct Disk / Mount" : "Browser Upload";
+    $("regSourceBadge").className = `badge ${sourceObj.isLocal ? "badge-ok" : "badge-accent"}`;
+
+    try {
+      const probe = await apiJson(`/api/probe?path=${encodeURIComponent(sourceObj.path)}`);
+      state.regProbe = probe;
+      const dims = getDisplayDimensions(probe);
+      state.regDisplayW = dims.w;
+      state.regDisplayH = dims.h;
+
+      // Default centered 60% box
+      const initW = Math.max(2, Math.round((dims.w * 0.6) / 2) * 2);
+      const initH = Math.max(2, Math.round((dims.h * 0.6) / 2) * 2);
+      const initX = Math.max(0, Math.round((dims.w - initW) / 2));
+      const initY = Math.max(0, Math.round((dims.h - initH) / 2));
+      state.regBoxes = [{ x: initX, y: initY, w: initW, h: initH }];
+      state.regActiveIdx = 0;
+
+      const dur = Number(probe.duration || 0);
+      const defaultTs = dur > 2 ? Number((dur * 0.1).toFixed(1)) : 0;
+      $("regTimestampRange").max = Math.max(1, dur);
+      $("regTimestampRange").value = defaultTs;
+      $("regTimestampInput").max = Math.max(1, dur);
+      $("regTimestampInput").value = defaultTs;
+
+      const v = probe.video || {};
+      $("regProbeBar").innerHTML = `
+        <div class="metric-box"><div class="metric-label">Source File</div><div class="metric-val truncate" title="${escapeHtml(probe.name)}">${escapeHtml(probe.name)}</div><div class="metric-sub">${formatBytes(probe.size_bytes)} · ${formatDuration(probe.duration)}</div></div>
+        <div class="metric-box"><div class="metric-label">Display Dimensions</div><div class="metric-val">${dims.w} × ${dims.h} px</div><div class="metric-sub">${escapeHtml((v.codec || "").toUpperCase())} ${v.rotation ? `· Rotated ${v.rotation}°` : ""}</div></div>
+      `;
+
+      $("regEmptyState").classList.add("hidden");
+      $("regWorkspace").classList.remove("hidden");
+      $("regResultCard").classList.add("hidden");
+      $("regProgressSection").classList.add("hidden");
+      $("regSaveDirectWrap").classList.toggle("hidden", !sourceObj.isLocal);
+      $("regSaveDirect").checked = Boolean(sourceObj.isLocal);
+
+      syncRegionInputsFromActiveBox();
+      setRegionMode(state.regMode);
+      await loadRegionFrame(defaultTs);
+    } catch (err) {
+      alert(`Could not load video for region editing: ${err.message}`);
+    }
+  }
+
+  async function loadRegionFrame(timestampSec) {
+    if (!state.regSource) return;
+    $("regLoadFrameBtn").disabled = true;
+    $("regLoadFrameBtn").textContent = "Loading...";
+    try {
+      const res = await apiJson("/api/region/frame", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: state.regSource.path, timestamp_sec: timestampSec }),
+      });
+      if (res.display_width && res.display_height) {
+        state.regDisplayW = res.display_width;
+        state.regDisplayH = res.display_height;
+      }
+      const img = $("regFrameImg");
+      img.onload = () => {
+        $("regStagePlaceholder").classList.add("hidden");
+        $("regStage").classList.remove("hidden");
+        renderRegionOverlay();
+      };
+      img.src = res.image_url;
+    } catch (err) {
+      alert(`Frame extraction failed: ${err.message}`);
+    } finally {
+      $("regLoadFrameBtn").disabled = false;
+      $("regLoadFrameBtn").textContent = "Load Frame";
+    }
+  }
+
+  function gatherRegionOptions() {
+    const boxes = state.regMode === "extract" ? state.regBoxes.slice(0, 1) : state.regBoxes;
+    return {
+      mode: state.regMode,
+      regions: boxes,
+      redact_style: $("regRedactStyle").value,
+      blur_sigma: Number($("regBlurSigma").value),
+      pixel_size: Number($("regPixelSize").value),
+      start_sec: $("regStartSec").value.trim(),
+      end_sec: $("regEndSec").value.trim(),
+      codec: $("regCodec").value,
+      crf: Number($("regCrf").value),
+      audio_mode: $("regAudioMode").value,
+      container: $("regContainer").value,
+      save_direct: Boolean(state.regSource?.isLocal && $("regSaveDirect").checked),
+    };
+  }
+
+  async function refreshRegionPreview() {
+    if (!state.regSource) return;
+    syncRedactStyleControls();
+    const options = gatherRegionOptions();
+    const stem = state.regProbe?.stem || "video";
+    const suffix = options.mode === "extract" ? "extracted" : "redacted";
+    $("regOutputPreviewName").textContent = `${stem}_${suffix}.${options.container}`;
+
+    try {
+      const data = await apiJson("/api/region/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: state.regSource.path,
+          source_is_local: Boolean(state.regSource.isLocal),
+          options,
+        }),
+      });
+      state.regPlan = data.plan;
+      $("regCommandBox").textContent = data.plan.command_str;
+
+      const noteEl = $("regCodecNoteBanner");
+      if (data.plan.codec_note) {
+        noteEl.textContent = data.plan.codec_note;
+        noteEl.classList.remove("hidden");
+      } else {
+        noteEl.classList.add("hidden");
+      }
+
+      const expList = $("regExplanations");
+      expList.innerHTML = "";
+      data.plan.explanations.forEach((item) => {
+        const div = document.createElement("div");
+        div.className = "explain-item";
+        div.innerHTML = `
+          <div class="explain-top">
+            <span class="explain-flag">${escapeHtml(item.flag)}</span>
+            <span class="badge badge-muted">${escapeHtml(item.category)}</span>
+          </div>
+          <div class="explain-title">${escapeHtml(item.title)}</div>
+          <div class="explain-desc">${escapeHtml(item.description)}</div>
+        `;
+        expList.appendChild(div);
+      });
+    } catch (err) {
+      $("regCommandBox").textContent = `Error: ${err.message}`;
+    }
+  }
+
+  // Interactive pointer drag/draw/resize on #regStage
+  (() => {
+    const stage = $("regStage");
+    if (!stage) return;
+    let dragState = null;
+
+    function pointerToNative(ev) {
+      const rect = $("regFrameImg").getBoundingClientRect();
+      const x = Math.max(0, Math.min(state.regDisplayW, Math.round(((ev.clientX - rect.left) / rect.width) * state.regDisplayW)));
+      const y = Math.max(0, Math.min(state.regDisplayH, Math.round(((ev.clientY - rect.top) / rect.height) * state.regDisplayH)));
+      return { x, y };
+    }
+
+    stage.addEventListener("pointerdown", (ev) => {
+      if (!state.regDisplayW || !state.regDisplayH) return;
+      const pt = pointerToNative(ev);
+      const handleEl = ev.target.closest(".region-handle");
+      const boxEl = ev.target.closest(".region-box");
+
+      if (handleEl) {
+        const idx = Number(handleEl.dataset.idx);
+        state.regActiveIdx = idx;
+        dragState = {
+          kind: "resize",
+          handle: handleEl.dataset.handle,
+          idx,
+          orig: { ...state.regBoxes[idx] },
+          start: pt,
+        };
+      } else if (boxEl) {
+        const idx = Number(boxEl.dataset.idx);
+        state.regActiveIdx = idx;
+        dragState = {
+          kind: "move",
+          idx,
+          orig: { ...state.regBoxes[idx] },
+          start: pt,
+        };
+      } else {
+        // Draw new rectangle
+        const idx = state.regMode === "extract" ? 0 : state.regActiveIdx;
+        state.regActiveIdx = idx;
+        state.regBoxes[idx] = { x: pt.x, y: pt.y, w: 2, h: 2 };
+        dragState = { kind: "draw", idx, start: pt };
+      }
+      stage.setPointerCapture(ev.pointerId);
+      renderRegionOverlay();
+    });
+
+    stage.addEventListener("pointermove", (ev) => {
+      if (!dragState) return;
+      const pt = pointerToNative(ev);
+      const snap = state.regMode === "extract";
+      const dw = state.regDisplayW;
+      const dh = state.regDisplayH;
+
+      if (dragState.kind === "draw") {
+        const x0 = Math.min(dragState.start.x, pt.x);
+        const y0 = Math.min(dragState.start.y, pt.y);
+        const w = Math.max(8, Math.abs(pt.x - dragState.start.x));
+        const h = Math.max(8, Math.abs(pt.y - dragState.start.y));
+        state.regBoxes[dragState.idx] = clampRegionBox({ x: x0, y: y0, w, h }, snap);
+      } else if (dragState.kind === "move") {
+        const dx = pt.x - dragState.start.x;
+        const dy = pt.y - dragState.start.y;
+        const nx = Math.max(0, Math.min(dw - dragState.orig.w, dragState.orig.x + dx));
+        const ny = Math.max(0, Math.min(dh - dragState.orig.h, dragState.orig.y + dy));
+        state.regBoxes[dragState.idx] = { ...dragState.orig, x: nx, y: ny };
+      } else if (dragState.kind === "resize") {
+        const o = dragState.orig;
+        let x1 = o.x;
+        let y1 = o.y;
+        let x2 = o.x + o.w;
+        let y2 = o.y + o.h;
+        if (dragState.handle.includes("w")) x1 = Math.min(x2 - 8, pt.x);
+        if (dragState.handle.includes("e")) x2 = Math.max(x1 + 8, pt.x);
+        if (dragState.handle.includes("n")) y1 = Math.min(y2 - 8, pt.y);
+        if (dragState.handle.includes("s")) y2 = Math.max(y1 + 8, pt.y);
+        state.regBoxes[dragState.idx] = clampRegionBox({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 }, snap);
+      }
+
+      syncRegionInputsFromActiveBox();
+      renderRegionOverlay();
+    });
+
+    const endDrag = (ev) => {
+      if (!dragState) return;
+      dragState = null;
+      if (stage.hasPointerCapture(ev.pointerId)) stage.releasePointerCapture(ev.pointerId);
+      refreshRegionPreview();
+    };
+    stage.addEventListener("pointerup", endDrag);
+    stage.addEventListener("pointercancel", endDrag);
+    window.addEventListener("resize", renderRegionOverlay);
+  })();
+
+  $("regUseOptSourceBtn").addEventListener("click", () => {
+    if (state.optSource) selectForRegion(state.optSource);
+  });
+  $("regModeExtractBtn").addEventListener("click", () => setRegionMode("extract"));
+  $("regModeRedactBtn").addEventListener("click", () => setRegionMode("redact"));
+
+  $("regTimestampRange").addEventListener("input", () => {
+    $("regTimestampInput").value = $("regTimestampRange").value;
+  });
+  $("regTimestampInput").addEventListener("input", () => {
+    $("regTimestampRange").value = $("regTimestampInput").value;
+  });
+  $("regLoadFrameBtn").addEventListener("click", () => {
+    loadRegionFrame(Number($("regTimestampInput").value || 0));
+  });
+
+  ["regX", "regY", "regW", "regH"].forEach((id) => {
+    $(id).addEventListener("input", () => {
+      const box = clampRegionBox(
+        {
+          x: $("regX").value,
+          y: $("regY").value,
+          w: $("regW").value,
+          h: $("regH").value,
+        },
+        state.regMode === "extract"
+      );
+      state.regBoxes[state.regActiveIdx] = box;
+      renderRegionOverlay();
+      refreshRegionPreview();
+    });
+  });
+
+  document.querySelectorAll(".reg-quick-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const dw = state.regDisplayW || 1920;
+      const dh = state.regDisplayH || 1080;
+      const q = btn.dataset.quick;
+      let box = { x: 0, y: 0, w: dw, h: dh };
+      if (q === "center169") {
+        const w = Math.min(dw, Math.round((dh * 16) / 9));
+        const h = Math.round((w * 9) / 16);
+        box = { x: Math.round((dw - w) / 2), y: Math.round((dh - h) / 2), w, h };
+      } else if (q === "center916") {
+        const h = dh;
+        const w = Math.min(dw, Math.round((h * 9) / 16));
+        box = { x: Math.round((dw - w) / 2), y: 0, w, h };
+      } else if (q === "top") {
+        box = { x: 0, y: 0, w: dw, h: Math.round(dh / 2) };
+      } else if (q === "bottom") {
+        box = { x: 0, y: Math.round(dh / 2), w: dw, h: Math.round(dh / 2) };
+      }
+      state.regBoxes[state.regActiveIdx] = clampRegionBox(box, state.regMode === "extract");
+      syncRegionInputsFromActiveBox();
+      renderRegionOverlay();
+      refreshRegionPreview();
+    });
+  });
+
+  $("regAddBoxBtn").addEventListener("click", () => {
+    const dw = state.regDisplayW || 1920;
+    const dh = state.regDisplayH || 1080;
+    const w = Math.max(40, Math.round(dw * 0.25));
+    const h = Math.max(40, Math.round(dh * 0.18));
+    state.regBoxes.push(clampRegionBox({ x: 40, y: 40, w, h }, false));
+    state.regActiveIdx = state.regBoxes.length - 1;
+    syncRegionInputsFromActiveBox();
+    renderRegionOverlay();
+    refreshRegionPreview();
+  });
+
+  [
+    "regRedactStyle", "regBlurSigma", "regPixelSize", "regStartSec", "regEndSec",
+    "regCodec", "regCrf", "regAudioMode", "regContainer", "regSaveDirect",
+  ].forEach((id) => {
+    $(id).addEventListener("input", () => {
+      syncRedactStyleControls();
+      renderRegionOverlay();
+      refreshRegionPreview();
+    });
+    $(id).addEventListener("change", () => {
+      syncRedactStyleControls();
+      renderRegionOverlay();
+      refreshRegionPreview();
+    });
+  });
+
+  $("regCopyCmdBtn").addEventListener("click", async () => {
+    const cmd = $("regCommandBox").textContent;
+    if (!cmd) return;
+    await navigator.clipboard.writeText(cmd);
+    $("regCopyCmdBtn").textContent = "Copied!";
+    setTimeout(() => ($("regCopyCmdBtn").textContent = "Copy Command"), 1400);
+  });
+
+  $("regStartBtn").addEventListener("click", async () => {
+    if (!state.regSource) return;
+    $("regStartBtn").disabled = true;
+    $("regCancelBtn").classList.remove("hidden");
+    $("regProgressSection").classList.remove("hidden");
+    $("regResultCard").classList.add("hidden");
+    $("regProgressFill").style.width = "0%";
+    $("regPctText").textContent = "0%";
+    $("regStageText").textContent = "Starting FFmpeg region job...";
+
+    try {
+      const res = await apiJson("/api/region/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: state.regSource.path,
+          source_is_local: Boolean(state.regSource.isLocal),
+          options: gatherRegionOptions(),
+        }),
+      });
+      state.regJobId = res.job_id;
+      if (state.regEventSource) state.regEventSource.close();
+      const es = new EventSource(`/api/jobs/${res.job_id}/events`);
+      state.regEventSource = es;
+
+      es.onmessage = (ev) => {
+        const job = JSON.parse(ev.data);
+        $("regStageText").textContent = job.stage || job.status;
+        $("regPctText").textContent = `${job.progress || 0}%`;
+        $("regProgressFill").style.width = `${job.progress || 0}%`;
+
+        const parts = [];
+        if (job.speed) parts.push(`Speed: ${job.speed}`);
+        if (job.fps) parts.push(`FPS: ${job.fps}`);
+        if (job.output_size_bytes) parts.push(`Output: ${formatBytes(job.output_size_bytes)}`);
+        if (job.eta_seconds !== null && job.eta_seconds !== undefined) parts.push(`ETA: ${formatDuration(job.eta_seconds)}`);
+        $("regTelemetry").textContent = parts.join("   |   ");
+
+        if (["completed", "failed", "cancelled"].includes(job.status)) {
+          es.close();
+          state.regEventSource = null;
+          $("regStartBtn").disabled = false;
+          $("regCancelBtn").classList.add("hidden");
+          renderRegionResult(job);
+        }
+      };
+      es.onerror = () => es.close();
+    } catch (err) {
+      $("regStartBtn").disabled = false;
+      $("regCancelBtn").classList.add("hidden");
+      alert(err.message);
+    }
+  });
+
+  $("regCancelBtn").addEventListener("click", async () => {
+    if (state.regJobId) await apiJson(`/api/jobs/${state.regJobId}/cancel`, { method: "POST" });
+  });
+
+  function renderRegionResult(job) {
+    const card = $("regResultCard");
+    card.classList.remove("hidden", "error");
+    if (job.status !== "completed" || !job.result) {
+      card.classList.add("error");
+      card.innerHTML = `<strong>${escapeHtml(job.stage || "Failed")}</strong><pre class="cmd-box" style="margin-top:8px">${escapeHtml(job.error || "Cancelled")}</pre>`;
+      return;
+    }
+
+    const r = job.result;
+    const canSaveToSource = state.regSource?.isLocal && !r.saved_to_source;
+    card.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+        <div>
+          <strong style="font-size:1rem">Complete: ${escapeHtml(r.output_name)}</strong>
+          <div class="muted-sm">${formatBytes(r.source_size_bytes)} → <strong>${formatBytes(r.output_size_bytes)}</strong> in ${r.elapsed_seconds}s</div>
+          <div class="mono muted-xs" style="margin-top:4px">${escapeHtml(r.output_path)}</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${canSaveToSource ? `<button type="button" id="regSaveToSourceBtn" class="btn btn-sm btn-primary">Save to Source Folder</button>` : ""}
+          <a class="btn btn-sm btn-secondary" href="/api/download?path=${encodeURIComponent(r.output_path)}&attachment=1">Download</a>
+          <button type="button" id="regCompareBtn" class="btn btn-sm btn-primary">Compare Against Original →</button>
+        </div>
+      </div>
+    `;
+
+    if (r.saved_to_source && state.currentDir) loadDirectory(state.currentDir);
+
+    $("regSaveToSourceBtn")?.addEventListener("click", async () => {
+      const saved = await apiJson(`/api/jobs/${job.id}/save-to-source`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ overwrite: false }),
+      });
+      alert(`Saved to: ${saved.saved_path}`);
+      if (state.currentDir) loadDirectory(state.currentDir);
+    });
+
+    $("regCompareBtn").addEventListener("click", () => {
+      setCompareSlot("A", { path: r.source_path, name: state.regProbe?.name || "Original", size_bytes: r.source_size_bytes });
+      setCompareSlot("B", { path: r.output_path, name: r.output_name, size_bytes: r.output_size_bytes });
+      switchTab("compare");
+    });
+  }
 
   // ---------- Init ----------
   checkHealth();

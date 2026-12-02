@@ -27,6 +27,9 @@
         <button class="tab-btn" role="tab" aria-selected="false" data-tab="rename">
           3. Rename Files
         </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="region">
+          4. Extract &amp; Redact
+        </button>
       </nav>
 
       <div id="ffmpegStatusPill" class="status-pill checking" title="Checking FFmpeg installation">
@@ -388,6 +391,208 @@
                 Apply Selected Renames
               </button>
               <span id="renameResultMsg" class="muted-sm"></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 4: EXTRACT & REDACT STATIC AREA -->
+        <div id="tab-region" class="tab-panel">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Extract or Redact Static Area</h2>
+                <p class="muted-sm">Select a fixed rectangular region by entering pixel coordinates or drawing directly on an extracted video frame.</p>
+              </div>
+              <div id="regSourceBadge" class="badge badge-muted">No file selected</div>
+            </div>
+
+            <div id="regEmptyState" class="empty-state">
+              Select a video from the left panel and click <strong>Extract / Redact</strong> (or click below if you already loaded a file in Optimize).
+              <div style="margin-top:12px">
+                <button type="button" id="regUseOptSourceBtn" class="btn btn-sm btn-secondary hidden">
+                  Use Currently Loaded Video
+                </button>
+              </div>
+            </div>
+
+            <div id="regWorkspace" class="hidden">
+              <div id="regProbeBar" class="probe-grid"></div>
+
+              <!-- Operation Mode -->
+              <div class="section-block">
+                <h3>1. Operation Mode</h3>
+                <div class="preset-grid">
+                  <button type="button" class="preset-card selected" id="regModeExtractBtn" data-reg-mode="extract">
+                    <div class="preset-head">
+                      <span>Extract Area (Crop &amp; Keep)</span>
+                      <span class="badge badge-accent">Keep Inside</span>
+                    </div>
+                    <div class="preset-desc">Crops the video to only the selected rectangle and discards everything outside it.</div>
+                  </button>
+                  <button type="button" class="preset-card" id="regModeRedactBtn" data-reg-mode="redact">
+                    <div class="preset-head">
+                      <span>Redact Area (Mask / Blur / Pixelate)</span>
+                      <span class="badge badge-warn">Remove Inside</span>
+                    </div>
+                    <div class="preset-desc">Keeps the full video frame and obscures one or more selected rectangular areas.</div>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Interactive Frame Selector -->
+              <div class="section-block">
+                <div class="section-header-row">
+                  <h3>2. Select Area on Frame or Enter Coordinates</h3>
+                  <div class="region-frame-controls">
+                    <label class="muted-xs" for="regTimestampRange">Frame at:</label>
+                    <input type="range" id="regTimestampRange" min="0" max="100" step="0.5" value="0" style="width:150px" />
+                    <input type="number" id="regTimestampInput" min="0" step="0.5" value="0" class="num-sm" aria-label="Timestamp in seconds" />
+                    <span class="muted-xs">sec</span>
+                    <button type="button" id="regLoadFrameBtn" class="btn btn-xs btn-secondary">Load Frame</button>
+                  </div>
+                </div>
+
+                <div id="regStageOuter" class="region-stage-outer">
+                  <div id="regStagePlaceholder" class="empty-state" style="padding:26px">
+                    Click <strong>Load Frame</strong> to extract a reference frame at the selected timestamp, or enter coordinates below directly.
+                  </div>
+                  <div id="regStage" class="region-stage hidden">
+                    <img id="regFrameImg" alt="Video reference frame for region selection" draggable="false" />
+                    <div id="regOverlayLayer" class="region-overlay-layer"></div>
+                  </div>
+                </div>
+                <div class="muted-xs" style="margin-top:6px">
+                  Tip: Click and drag on the frame to draw a box, drag inside a box to move it, or drag its corner handles to resize.
+                </div>
+
+                <!-- Numeric Coordinates & Quick Presets -->
+                <div class="controls-grid" style="margin-top:12px">
+                  <label class="field">
+                    <span>X (Left px)</span>
+                    <input type="number" id="regX" min="0" step="1" value="0" />
+                  </label>
+                  <label class="field">
+                    <span>Y (Top px)</span>
+                    <input type="number" id="regY" min="0" step="1" value="0" />
+                  </label>
+                  <label class="field">
+                    <span>Width (px)</span>
+                    <input type="number" id="regW" min="2" step="2" value="640" />
+                  </label>
+                  <label class="field">
+                    <span>Height (px)</span>
+                    <input type="number" id="regH" min="2" step="2" value="360" />
+                  </label>
+                </div>
+
+                <div class="toggles-row">
+                  <button type="button" class="btn btn-xs btn-secondary reg-quick-btn" data-quick="center169">Center 16:9</button>
+                  <button type="button" class="btn btn-xs btn-secondary reg-quick-btn" data-quick="center916">Center 9:16 (Vertical)</button>
+                  <button type="button" class="btn btn-xs btn-secondary reg-quick-btn" data-quick="top">Top Half</button>
+                  <button type="button" class="btn btn-xs btn-secondary reg-quick-btn" data-quick="bottom">Bottom Half</button>
+                  <button type="button" class="btn btn-xs btn-secondary reg-quick-btn" data-quick="reset">Full Frame</button>
+                  <button type="button" id="regAddBoxBtn" class="btn btn-xs btn-primary hidden">+ Add Another Redaction Box</button>
+                </div>
+
+                <!-- Redact multi-box list & style options -->
+                <div id="regRedactOptions" class="hidden" style="margin-top:14px">
+                  <div id="regBoxesList" class="region-boxes-list"></div>
+                  <div class="controls-grid" style="margin-top:10px">
+                    <label class="field">
+                      <span>Redaction Style</span>
+                      <select id="regRedactStyle">
+                        <option value="mask">Solid Black Mask (Irreversible)</option>
+                        <option value="blur">Gaussian Blur</option>
+                        <option value="pixelate">Pixelate / Mosaic</option>
+                      </select>
+                    </label>
+                    <label class="field hidden" id="regBlurField">
+                      <span>Blur Strength (Sigma <span id="regBlurLabel">24</span>)</span>
+                      <input type="range" id="regBlurSigma" min="6" max="55" step="1" value="24" />
+                    </label>
+                    <label class="field hidden" id="regPixelField">
+                      <span>Mosaic Block Size (<span id="regPixelLabel">18</span> px)</span>
+                      <input type="range" id="regPixelSize" min="6" max="60" step="2" value="18" />
+                    </label>
+                    <label class="field">
+                      <span>Optional Start Time (sec)</span>
+                      <input type="number" id="regStartSec" min="0" step="0.1" placeholder="Entire video" />
+                    </label>
+                    <label class="field">
+                      <span>Optional End Time (sec)</span>
+                      <input type="number" id="regEndSec" min="0" step="0.1" placeholder="Entire video" />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Output & Encoding Settings -->
+              <div class="section-block">
+                <h3>3. Output &amp; Encoding Settings</h3>
+                <div class="controls-grid">
+                  <label class="field">
+                    <span>Video Codec</span>
+                    <select id="regCodec">
+                      <option value="libx265">libx265 (HEVC — Best Quality/Size)</option>
+                      <option value="auto_gpu_hevc">Auto GPU HEVC (Mac/Win Hardware)</option>
+                      <option value="libx264">libx264 (H.264 — Max Compatibility)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Quality (CRF <span id="regCrfLabel">19</span>)</span>
+                    <input type="range" id="regCrf" min="14" max="28" step="1" value="19" />
+                  </label>
+                  <label class="field">
+                    <span>Audio Strategy</span>
+                    <select id="regAudioMode">
+                      <option value="copy" selected>Copy Original Audio (Bit-Exact)</option>
+                      <option value="smart">Smart (Copy AAC/AC3, else AAC 192k)</option>
+                      <option value="aac">Re-encode to AAC 192k</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Output Container</span>
+                    <select id="regContainer">
+                      <option value="mp4">.mp4</option>
+                      <option value="mov">.mov</option>
+                      <option value="mkv">.mkv</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="toggles-row">
+                  <label class="checkbox-inline" id="regSaveDirectWrap">
+                    <input type="checkbox" id="regSaveDirect" checked />
+                    <span>Save directly to source folder as <strong id="regOutputPreviewName" class="mono">name_extracted.mp4</strong></span>
+                  </label>
+                </div>
+              </div>
+
+              <!-- FFmpeg Command & Explanations -->
+              <div class="section-block">
+                <div class="section-header-row">
+                  <h3>4. Generated FFmpeg Command &amp; Explanations</h3>
+                  <button type="button" id="regCopyCmdBtn" class="btn btn-xs btn-secondary">Copy Command</button>
+                </div>
+                <div id="regCodecNoteBanner" class="info-note hidden"></div>
+                <pre id="regCommandBox" class="cmd-box"></pre>
+                <div id="regExplanations" class="explain-list"></div>
+              </div>
+
+              <div class="action-bar">
+                <button type="button" id="regStartBtn" class="btn btn-primary">▶ Run Extract / Redact</button>
+                <button type="button" id="regCancelBtn" class="btn btn-danger hidden">■ Cancel</button>
+              </div>
+
+              <div id="regProgressSection" class="progress-panel hidden">
+                <div class="progress-head">
+                  <strong id="regStageText">Processing...</strong>
+                  <span id="regPctText" class="mono">0%</span>
+                </div>
+                <div class="progress-track"><div id="regProgressFill" class="progress-fill"></div></div>
+                <div id="regTelemetry" class="telemetry-row"></div>
+              </div>
+
+              <div id="regResultCard" class="result-card hidden"></div>
             </div>
           </div>
         </div>

@@ -18,6 +18,10 @@ A self-contained, cross-platform (macOS & Windows) local web application for com
 3. **Rename Files**
    - Single-file inline rename and multi-file batch renamer (Find/Replace, Regex, Prefix/Suffix, Case/Slugify, Sequential Numbering) with live preview and collision detection.
 
+4. **Extract & Redact Static Area**
+   - Extract (crop and keep only) a fixed rectangular region (`<name>_extracted.<ext>`) or redact (solid black mask, Gaussian blur, or mosaic pixelate) one or more static areas (`<name>_redacted.<ext>`), with optional start/end time window.
+   - Define coordinates numerically (`X`, `Y`, `Width`, `Height`) or draw/drag/resize directly on an extracted video frame (with rotation-aware pixel mapping).
+
 ## Quick Start (Self-Contained, Zero Global Installs)
 
 Everything stays inside the project directory (`.venv/`, `.bin/`, `.studio_data/`, and `studio.config.json`).

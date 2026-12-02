@@ -123,97 +123,19 @@ def _select_available_codec(requested: str, caps: dict[str, Any]) -> tuple[str, 
     return requested, None
 
 
-def build_ffmpeg_plan(
-    probe: dict[str, Any],
-    options: dict[str, Any],
-    source_is_local: bool = True,
-) -> dict[str, Any]:
-    """Construct the exact FFmpeg command, flag explanations, and target output paths."""
-    ensure_app_dirs()
-    caps = get_ffmpeg_capabilities()
-    preset_id = options.get("preset") or "hevc_balanced"
-    preset = PRESETS.get(preset_id, PRESETS["hevc_balanced"])
-
-    codec_req = options.get("codec") or preset["codec"]
-    codec, codec_note = _select_available_codec(codec_req, caps)
-
-    crf = int(options.get("crf", preset.get("crf", 20)))
-    vt_quality = int(options.get("vt_quality", preset.get("vt_quality", 65)))
-    speed_preset = options.get("speed_preset") or preset.get("speed_preset", "medium")
-    container = (options.get("container") or preset.get("container", "mp4")).lstrip(".").lower()
-    if container not in {"mp4", "mov", "mkv"}:
-        container = "mp4"
-
-    audio_mode = options.get("audio_mode") or preset.get("audio_mode", "smart")
-    audio_bitrate = options.get("audio_bitrate") or preset.get("audio_bitrate", "192k")
-    max_height = options.get("max_height", preset.get("max_height"))
-    max_height = int(max_height) if max_height else None
-    preserve_hdr = bool(options.get("preserve_hdr", True))
-    sync_safe = bool(options.get("sync_safe", True))
-    save_direct = bool(options.get("save_direct", True)) and source_is_local
-
-    src_path = Path(probe["path"])
-    video_meta = probe.get("video") or {}
-    audio_meta = probe.get("audio")
-
-    # Output path naming: <name>_optimized.<ext>
-    recommended_source_out = build_optimized_output_path(src_path, f".{container}")
-    if save_direct:
-        output_path = ensure_unique_path(recommended_source_out)
-    else:
-        output_path = ensure_unique_path(get_output_staging_dir() / recommended_source_out.name)
-
-    ffmpeg_bin = caps.get("ffmpeg_path") or "ffmpeg"
-    args: list[str] = [ffmpeg_bin, "-hide_banner", "-y"]
-    explanations: list[dict[str, str]] = []
-
-    explanations.append({
-        "flag": "-hide_banner -y",
-        "category": "General",
-        "title": "Clean output & overwrite protection",
-        "description": "Hides FFmpeg build header noise and permits writing to the freshly allocated unique target filename.",
-    })
-
-    # Input
-    args.extend(["-i", str(src_path)])
-    explanations.append({
-        "flag": f"-i {shlex.quote(src_path.name)}",
-        "category": "Input",
-        "title": "Source media input",
-        "description": f"Reads '{src_path.name}' directly from its location without intermediate decoding copies.",
-    })
-
-    # Stream mapping (primary video + optional primary audio, skip random data/timecode tracks that break MP4)
-    args.extend(["-map", "0:v:0", "-map", "0:a:0?"])
-    explanations.append({
-        "flag": "-map 0:v:0 -map 0:a:0?",
-        "category": "Streams",
-        "title": "Select primary video & audio streams",
-        "description": "Maps the main video stream and optional audio stream (`?` prevents failure on silent videos), dropping incompatible camera metadata/timecode streams.",
-    })
-
-    # Video filters (scaling if requested)
-    src_height = video_meta.get("height") or 0
-    vf_filters: list[str] = []
-    if max_height and src_height > max_height:
-        # -2 ensures width stays divisible by 2 for YUV420
-        vf_filters.append(f"scale=-2:{max_height}:flags=lanczos")
-        explanations.append({
-            "flag": f"-vf scale=-2:{max_height}:flags=lanczos",
-            "category": "Resolution",
-            "title": f"High-quality Lanczos downscale to {max_height}p",
-            "description": f"Source is {src_height}p; scales down to {max_height}p using Lanczos resampling (maintaining aspect ratio and even dimensions).",
-        })
-
-    if vf_filters:
-        args.extend(["-vf", ",".join(vf_filters)])
-
-    # Pixel format & HDR handling
-    src_pix_fmt = video_meta.get("pix_fmt") or "yuv420p"
-    is_10bit = video_meta.get("bit_depth", 8) >= 10
-    is_hdr = bool(video_meta.get("is_hdr"))
-
-    # Codec-specific flags
+def append_video_codec_flags(
+    args: list[str],
+    explanations: list[dict[str, str]],
+    *,
+    codec: str,
+    crf: int,
+    vt_quality: int,
+    speed_preset: str,
+    is_10bit: bool,
+    is_hdr: bool,
+    preserve_hdr: bool,
+) -> None:
+    """Append video codec, pixel format, and compatibility flags + explanations."""
     if codec == "libx265":
         args.extend(["-c:v", "libx265", "-crf", str(crf), "-preset", speed_preset])
         explanations.append({
@@ -250,7 +172,6 @@ def build_ffmpeg_plan(
             "description": "Sets the MP4 codec tag to `hvc1` instead of `hev1` so macOS Finder, QuickTime, iOS, and Safari play the video natively.",
         })
 
-        # Quiet x265 stats noise while keeping errors visible
         x265_params = ["log-level=error"]
         if is_hdr and preserve_hdr:
             x265_params.append("hdr-opt=1")
@@ -258,10 +179,7 @@ def build_ffmpeg_plan(
 
     elif codec == "hevc_videotoolbox":
         args.extend(["-c:v", "hevc_videotoolbox", "-q:v", str(vt_quality), "-allow_sw", "1", "-tag:v", "hvc1"])
-        if is_10bit and preserve_hdr:
-            args.extend(["-pix_fmt", "p010le"])
-        else:
-            args.extend(["-pix_fmt", "yuv420p"])
+        args.extend(["-pix_fmt", "p010le" if (is_10bit and preserve_hdr) else "yuv420p"])
         explanations.append({
             "flag": f"-c:v hevc_videotoolbox -q:v {vt_quality} -allow_sw 1 -tag:v hvc1",
             "category": "Video Codec",
@@ -326,7 +244,6 @@ def build_ffmpeg_plan(
         })
 
     else:
-        # libx264 default fallback
         args.extend(["-c:v", "libx264", "-crf", str(crf), "-preset", speed_preset, "-pix_fmt", "yuv420p"])
         explanations.append({
             "flag": f"-c:v libx264 -crf {crf} -preset {speed_preset} -pix_fmt yuv420p",
@@ -338,7 +255,19 @@ def build_ffmpeg_plan(
             ),
         })
 
-    # Audio Sync Protection (crucial for VFR iPhone MOVs & container timing)
+
+def append_sync_and_audio_flags(
+    args: list[str],
+    explanations: list[dict[str, str]],
+    *,
+    video_meta: dict[str, Any],
+    audio_meta: dict[str, Any] | None,
+    sync_safe: bool,
+    audio_mode: str,
+    audio_bitrate: str,
+    container: str,
+) -> None:
+    """Append VFR/PTS sync-safety and audio encoding flags + explanations."""
     if sync_safe:
         if video_meta.get("is_vfr"):
             args.extend(["-fps_mode", "passthrough", "-avoid_negative_ts", "make_zero"])
@@ -360,11 +289,9 @@ def build_ffmpeg_plan(
                 "description": "Normalizes negative PTS/DTS offsets at the start of the stream so audio and video begin cleanly together without priming drift.",
             })
 
-    # Audio encoding strategy
     if audio_meta:
         src_acodec = (audio_meta.get("codec") or "").lower()
         src_abps = audio_meta.get("bitrate") or 0
-        # In smart mode, copy audio directly if it's already efficient AAC/AC3/Opus <= 280 kbps
         use_copy = audio_mode == "copy" or (
             audio_mode == "smart"
             and src_acodec in {"aac", "ac3", "eac3"}
@@ -395,7 +322,14 @@ def build_ffmpeg_plan(
                 ),
             })
 
-    # Metadata & Streaming optimization
+
+def append_metadata_and_container_flags(
+    args: list[str],
+    explanations: list[dict[str, str]],
+    *,
+    container: str,
+) -> None:
+    """Append metadata preservation and MP4/MOV faststart flags."""
     args.extend(["-map_metadata", "0"])
     explanations.append({
         "flag": "-map_metadata 0",
@@ -412,6 +346,109 @@ def build_ffmpeg_plan(
             "title": "Instant web playback & extended metadata",
             "description": "Relocates the MP4/MOV index (`moov` atom) to the beginning of the file so browsers and Google Drive start streaming immediately without buffering the whole file.",
         })
+
+
+def build_ffmpeg_plan(
+    probe: dict[str, Any],
+    options: dict[str, Any],
+    source_is_local: bool = True,
+) -> dict[str, Any]:
+    """Construct the exact FFmpeg command, flag explanations, and target output paths."""
+    ensure_app_dirs()
+    caps = get_ffmpeg_capabilities()
+    preset_id = options.get("preset") or "hevc_balanced"
+    preset = PRESETS.get(preset_id, PRESETS["hevc_balanced"])
+
+    codec_req = options.get("codec") or preset["codec"]
+    codec, codec_note = _select_available_codec(codec_req, caps)
+
+    crf = int(options.get("crf", preset.get("crf", 20)))
+    vt_quality = int(options.get("vt_quality", preset.get("vt_quality", 65)))
+    speed_preset = options.get("speed_preset") or preset.get("speed_preset", "medium")
+    container = (options.get("container") or preset.get("container", "mp4")).lstrip(".").lower()
+    if container not in {"mp4", "mov", "mkv"}:
+        container = "mp4"
+
+    audio_mode = options.get("audio_mode") or preset.get("audio_mode", "smart")
+    audio_bitrate = options.get("audio_bitrate") or preset.get("audio_bitrate", "192k")
+    max_height = options.get("max_height", preset.get("max_height"))
+    max_height = int(max_height) if max_height else None
+    preserve_hdr = bool(options.get("preserve_hdr", True))
+    sync_safe = bool(options.get("sync_safe", True))
+    save_direct = bool(options.get("save_direct", True)) and source_is_local
+
+    src_path = Path(probe["path"])
+    video_meta = probe.get("video") or {}
+    audio_meta = probe.get("audio")
+
+    recommended_source_out = build_optimized_output_path(src_path, f".{container}")
+    if save_direct:
+        output_path = ensure_unique_path(recommended_source_out)
+    else:
+        output_path = ensure_unique_path(get_output_staging_dir() / recommended_source_out.name)
+
+    ffmpeg_bin = caps.get("ffmpeg_path") or "ffmpeg"
+    args: list[str] = [ffmpeg_bin, "-hide_banner", "-y"]
+    explanations: list[dict[str, str]] = []
+
+    explanations.append({
+        "flag": "-hide_banner -y",
+        "category": "General",
+        "title": "Clean output & overwrite protection",
+        "description": "Hides FFmpeg build header noise and permits writing to the freshly allocated unique target filename.",
+    })
+
+    args.extend(["-i", str(src_path)])
+    explanations.append({
+        "flag": f"-i {shlex.quote(src_path.name)}",
+        "category": "Input",
+        "title": "Source media input",
+        "description": f"Reads '{src_path.name}' directly from its location without intermediate decoding copies.",
+    })
+
+    args.extend(["-map", "0:v:0", "-map", "0:a:0?"])
+    explanations.append({
+        "flag": "-map 0:v:0 -map 0:a:0?",
+        "category": "Streams",
+        "title": "Select primary video & audio streams",
+        "description": "Maps the main video stream and optional audio stream (`?` prevents failure on silent videos), dropping incompatible camera metadata/timecode streams.",
+    })
+
+    src_height = video_meta.get("height") or 0
+    if max_height and src_height > max_height:
+        args.extend(["-vf", f"scale=-2:{max_height}:flags=lanczos"])
+        explanations.append({
+            "flag": f"-vf scale=-2:{max_height}:flags=lanczos",
+            "category": "Resolution",
+            "title": f"High-quality Lanczos downscale to {max_height}p",
+            "description": f"Source is {src_height}p; scales down to {max_height}p using Lanczos resampling (maintaining aspect ratio and even dimensions).",
+        })
+
+    is_10bit = video_meta.get("bit_depth", 8) >= 10
+    is_hdr = bool(video_meta.get("is_hdr"))
+
+    append_video_codec_flags(
+        args,
+        explanations,
+        codec=codec,
+        crf=crf,
+        vt_quality=vt_quality,
+        speed_preset=speed_preset,
+        is_10bit=is_10bit,
+        is_hdr=is_hdr,
+        preserve_hdr=preserve_hdr,
+    )
+    append_sync_and_audio_flags(
+        args,
+        explanations,
+        video_meta=video_meta,
+        audio_meta=audio_meta,
+        sync_safe=sync_safe,
+        audio_mode=audio_mode,
+        audio_bitrate=audio_bitrate,
+        container=container,
+    )
+    append_metadata_and_container_flags(args, explanations, container=container)
 
     args.append(str(output_path))
     explanations.append({

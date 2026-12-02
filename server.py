@@ -33,6 +33,12 @@ from media_utils import (
     subprocess_kwargs,
 )
 from optimizer import JOB_MANAGER, PRESETS, build_ffmpeg_plan
+from region_editor import (
+    build_region_ffmpeg_plan,
+    extract_region_frame,
+    get_region_preview_dir,
+    start_region_job,
+)
 
 STATIC_DIR = APP_DIR / "static"
 
@@ -220,6 +226,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     self._serve_file(asset_path)
                     return
                 self._send_error_json("Invalid asset path", 400)
+                return
+
+            if path.startswith("/api/region/asset/"):
+                filename = Path(path.split("/")[4] if len(path.split("/")) >= 5 else "").name
+                if not filename:
+                    self._send_error_json("Invalid region asset path", 400)
+                    return
+                asset_path = get_region_preview_dir() / filename
+                self._serve_file(asset_path)
                 return
 
             # Static files
@@ -421,6 +436,38 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     return
                 job_id = start_compare_job(path_a, path_b, mode=mode)
                 self._send_json({"job_id": job_id})
+                return
+
+            if path == "/api/region/frame":
+                src_path = body.get("path", "")
+                if not src_path:
+                    self._send_error_json("Missing source video path.")
+                    return
+                ts = float(body.get("timestamp_sec") or 0.0)
+                self._send_json(extract_region_frame(src_path, timestamp_sec=ts))
+                return
+
+            if path == "/api/region/preview":
+                src_path = body.get("path", "")
+                if not src_path:
+                    self._send_error_json("Missing source video path.")
+                    return
+                probe = probe_media(src_path)
+                source_is_local = bool(body.get("source_is_local", True))
+                plan = build_region_ffmpeg_plan(probe, body.get("options") or {}, source_is_local=source_is_local)
+                self._send_json({"probe": probe, "plan": plan})
+                return
+
+            if path == "/api/region/start":
+                src_path = body.get("path", "")
+                if not src_path:
+                    self._send_error_json("Missing source video path.")
+                    return
+                probe = probe_media(src_path)
+                source_is_local = bool(body.get("source_is_local", True))
+                plan = build_region_ffmpeg_plan(probe, body.get("options") or {}, source_is_local=source_is_local)
+                job_id = start_region_job(probe, plan)
+                self._send_json({"job_id": job_id, "plan": plan, "probe": probe})
                 return
 
             if path == "/api/sync/apply-fix":
